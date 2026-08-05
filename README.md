@@ -66,6 +66,3 @@ https://store.steampowered.com/app/730/CounterStrike_2/
 - A API da Steam pode retornar HTTP 429 em listas muito grandes. Reduza `maxConcorrencia` se isso ocorrer com frequência.
 - Jogos removidos da loja ou indisponíveis na região configurada retornam `success: false` e são ignorados silenciosamente.
 
-## Licença
-
-MIT
