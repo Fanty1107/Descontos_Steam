@@ -1,105 +1,149 @@
 package main
 
 import (
-	"bufio"
+	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"os"
-	"strings"
+	"strconv"
+	"sync"
+	"time"
 )
 
+type PrecoSteam struct {
+	Moeda          string `json:"currency"`
+	PrecoFinal     int    `json:"final"`
+	Desconto       int    `json:"discount_percent"`
+	TextoFormatado string `json:"final_formatted"`
+}
+
+type DadosJogo struct {
+	Nome     string      `json:"name"`
+	Gratuito bool        `json:"is_free"`
+	Preco    *PrecoSteam `json:"price_overview"`
+}
+
+type RespostaSteam struct {
+	Sucesso bool       `json:"success"`
+	Dados   *DadosJogo `json:"data"`
+}
+
+type Games struct {
+	Jogos []int `json:"jogos"`
+}
+
+
+type resultadoJogo struct {
+	appID int
+	resp  RespostaSteam
+	err   error
+}
+
 func main() {
-	menu()
-	opcao := lerOpcao()
-	switch opcao {
-	case 1:
-		testarSite()
-	case 0:
-		fmt.Println("saindo do programa")
-		os.Exit(0)
-	default:
-		fmt.Println("Resposta invalida saindo do programa")
-		os.Exit(-1)
+	pais := "BR"
+
+	games, err := get_data()
+	if err != nil {
+		fmt.Println("Erro ao ler dados:", err)
+		return
 	}
 
-}
-func menu() {
-	fmt.Println("\n=== MONITOR DE PROMOÇÕES DA STEAM ===")
-	fmt.Println("1 - Checar descontos na Lista de Desejos")
-	fmt.Println("0 - Sair do Programa")
-	fmt.Println("=====================================")
-	fmt.Println("Selecione uma opção:")
+	fmt.Printf("Iniciando busca! Verificando %d jogos...\n\n", len(games.Jogos))
 
-}
-func lerOpcao() int {
-	var opcao int
-	fmt.Scan(&opcao)
-	return opcao
-}
-func testarSite() {
-	sites := lerArquivoTxt()
 
-	for _, site := range sites {
-		resposta, err := http.Get(site)
-		if err != nil {
-			fmt.Println("Ocorreu um erro:", err)
+	const maxConcorrencia = 5
+	sem := make(chan struct{}, maxConcorrencia)
+	var wg sync.WaitGroup
+	resultados := make(chan resultadoJogo, len(games.Jogos))
+
+	for _, id := range games.Jogos {
+		wg.Add(1)
+		sem <- struct{}{} 
+		go func(appID int) {
+			defer wg.Done()
+			defer func() { <-sem }() 
+
+			resp, err := get_game_details(appID, pais)
+			resultados <- resultadoJogo{appID: appID, resp: resp, err: err}
+
+			time.Sleep(300 * time.Millisecond)
+		}(id)
+	}
+
+	go func() {
+		wg.Wait()
+		close(resultados)
+	}()
+
+	encontrados := 0
+	for r := range resultados {
+		if r.err != nil {
+			fmt.Printf("Erro ao consultar appid %d: %v\n", r.appID, r.err)
 			continue
 		}
-
-		corpoEmBytes, _ := io.ReadAll(resposta.Body)
-		codigoHTML := string(corpoEmBytes)
-
-		partes := strings.Split(codigoHTML, "game_area_purchase")
-		estaEmPromocao := false
-
-		for i := 1; i < len(partes); i++ {
-			pedaco := partes[i]
-
-			if len(pedaco) > 2000 {
-				pedaco = pedaco[:2000]
-			}
-
-			if strings.Contains(pedaco, "discount_pct") {
-				estaEmPromocao = true
-				break
-			}
+		if !r.resp.Sucesso || r.resp.Dados == nil {
+			continue
 		}
-
-		if estaEmPromocao {
-			fmt.Println("Game:", formatarTextoSite(site), "ESTÁ EM PROMOÇÃO!")
-		} else {
-			fmt.Println("Game:", formatarTextoSite(site), "- Preço normal.")
+		dados := r.resp.Dados
+		if !dados.Gratuito && dados.Preco != nil && dados.Preco.Desconto > 0 {
+			fmt.Printf("%s está em promoção (-%d%%) custando %s\n",
+				dados.Nome, dados.Preco.Desconto, dados.Preco.TextoFormatado)
+			encontrados++
 		}
-		resposta.Body.Close()
 	}
+
+	fmt.Printf("\nBusca finalizada! %d jogo(s) em promoção encontrados.\n", encontrados)
 }
-func lerArquivoTxt() []string {
-	var sites []string
 
-	arquivo, err := os.Open("links.txt")
+func get_game_details(appID int, codigoPais string) (RespostaSteam, error) {
+	var vazio RespostaSteam
 
+	url := fmt.Sprintf(
+		"https://store.steampowered.com/api/appdetails?appids=%d&cc=%s&l=brazilian",
+		appID, codigoPais,
+	)
+
+	req, err := http.NewRequest(http.MethodGet, url, nil)
 	if err != nil {
-		fmt.Println("Ocorreu um erro:", err)
+		return vazio, fmt.Errorf("erro ao montar requisição: %w", err)
 	}
-	leitor := bufio.NewReader(arquivo)
-	for {
-		linha, err := leitor.ReadString('\n')
-		linha = strings.TrimSpace(linha)
-		sites = append(sites, linha)
-		if err == io.EOF {
-			break
-		}
+	req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; SteamDiscountChecker/1.0)")
+
+	cliente := &http.Client{Timeout: 10 * time.Second}
+	resp, err := cliente.Do(req)
+	if err != nil {
+		return vazio, fmt.Errorf("erro na requisição: %w", err)
 	}
-	arquivo.Close()
-	return sites
+	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusTooManyRequests {
+		return vazio, fmt.Errorf("rate limit da Steam atingido (HTTP 429) para appid %d", appID)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return vazio, fmt.Errorf("status inesperado (%d) para appid %d", resp.StatusCode, appID)
+	}
+
+	var bruto map[string]RespostaSteam
+	if err := json.NewDecoder(resp.Body).Decode(&bruto); err != nil {
+		return vazio, fmt.Errorf("erro ao decodificar JSON: %w", err)
+	}
+
+	resultado, ok := bruto[strconv.Itoa(appID)]
+	if !ok {
+		return vazio, fmt.Errorf("resposta sem dados para appid %d", appID)
+	}
+
+	return resultado, nil
 }
-func formatarTextoSite(site string) string {
-	partes := strings.Split(site, "/")
-	for i := len(partes) - 1; i >= 0; i-- {
-		if partes[i] != "" {
-			return partes[i]
-		}
+
+func get_data() (Games, error) {
+	var games Games
+	dados, err := os.ReadFile("games.json")
+	if err != nil {
+		return games, fmt.Errorf("erro ao ler games.json: %w", err)
 	}
-	return site
+	if err = json.Unmarshal(dados, &games); err != nil {
+		return games, fmt.Errorf("erro ao decodificar o JSON: %w", err)
+	}
+	return games, nil
 }
