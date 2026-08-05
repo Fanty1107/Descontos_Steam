@@ -15,8 +15,8 @@ A API `appdetails` da Steam não suporta consultas em lote de forma confiável: 
 ## Instalação
 
 ```bash
-git clone <url-do-repositorio>
-cd <nome-do-repositorio>
+git clone https://github.com/Fanty1107/SteamTracker_CLI.git
+cd SteamTracker_CLI
 go build -o steam-checker main.go
 ```
 
